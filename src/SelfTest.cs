@@ -16,6 +16,7 @@ public static class SelfTest
     private static int _fail;
     private static string _outDir = "";
     public static Process? SeedProc;
+    public static Aria2Manager? CurrentMgr;
 
     private static void Check(string name, bool ok, string detail = "")
     {
@@ -31,7 +32,7 @@ public static class SelfTest
         _outDir = outDir;
         try { RunAsync(outDir).GetAwaiter().GetResult(); }
         catch (Exception ex) { Check("selftest-crash", false, ex.ToString()); }
-        finally { try { SeedProc?.Kill(entireProcessTree: true); } catch { } }
+        finally { try { SeedProc?.Kill(entireProcessTree: true); } catch { } try { CurrentMgr?.Dispose(); } catch { } }
         Lines.Add(_fail == 0 ? "ALL PASS" : $"FAILURES={_fail}");
         File.WriteAllLines(Path.Combine(outDir, "selftest-result.txt"), Lines);
         return _fail == 0 ? 0 : 1;
@@ -100,15 +101,17 @@ public static class SelfTest
             SaveDir = Path.Combine(work, "dl"),
             Mode = "extreme", GithubMirror = false, ClipboardWatch = false,
         };
-        var mgr = new Aria2Manager(settings);
+        var mgr = new Aria2Manager(settings); CurrentMgr = mgr;
         await mgr.StartAsync();
         Check("aria2-start", mgr.Running, $"pid={mgr.ProcessId} startupMs={mgr.StartupTime.TotalMilliseconds:0}");
         Check("cold-start-under-10s", mgr.StartupTime.TotalSeconds < 10, $"{mgr.StartupTime.TotalMilliseconds:0}ms");
 
         // HTTP download + pause/resume + hash
-        server.ThrottleBytesPerSec = 2 * 1024 * 1024;
-        var gid = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/a.bin");
-        await Task.Delay(600);
+        server.ThrottleBytesPerSec = 256 * 1024; // per connection; limit split so it cannot finish before pause
+        var gid = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/a.bin", paused: true);
+        await mgr.ChangeOptionAsync(gid, new() { ["split"] = "2", ["max-connection-per-server"] = "2" });
+        await mgr.ResumeAsync(gid);
+        await Task.Delay(800);
         await mgr.PauseAsync(gid);
         await Task.Delay(600);
         var paused = await mgr.StatusAsync(gid);
@@ -199,7 +202,7 @@ public static class SelfTest
         Check("shutdown-no-residual", !IsAlive(ariaPid), $"pid={ariaPid}");
         mgr.Dispose();
 
-        var mgr2 = new Aria2Manager(settings);
+        var mgr2 = new Aria2Manager(settings); CurrentMgr = mgr2;
         await mgr2.StartAsync();
         await Task.Delay(1000);
         var restored = await mgr2.ListAsync();
