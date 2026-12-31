@@ -172,7 +172,7 @@ public sealed class DownloadManager : IDisposable
     /// (rqbit hash-checks existing pieces and continues). On any failure the aria2
     /// task is resumed and kept — tasks never vanish on upgrade.
     /// </summary>
-    public async Task<(int migrated, int kept)> MigrateLegacyBtAsync(int timeoutSec = 90)
+    public async Task<(int migrated, int kept)> MigrateLegacyBtAsync(int timeoutSec = 90, IEnumerable<string>? trackers = null)
     {
         int migrated = 0, kept = 0;
         if (!Rq.Running) return (0, 0);
@@ -205,8 +205,21 @@ public sealed class DownloadManager : IDisposable
             await Task.Delay(500);
             try
             {
-                int id = await Rq.AddMagnetAsync(magnet, t.Dir,
-                    outputFolderOverride: output, timeoutSec: timeoutSec);
+                int id;
+                // aria2 saves magnet metadata as <infohash>.torrent in the task dir;
+                // using it avoids a metadata re-fetch during migration.
+                var metaFile = Path.Combine(t.Dir, hash.ToLowerInvariant() + ".torrent");
+                if (File.Exists(metaFile))
+                {
+                    Log.Write($"migration using saved metadata {metaFile}");
+                    id = await Rq.AddTorrentAsync(File.ReadAllBytes(metaFile), t.Dir,
+                        outputFolderOverride: output);
+                }
+                else
+                {
+                    id = await Rq.AddMagnetAsync(magnet, t.Dir, trackers: trackers,
+                        outputFolderOverride: output, timeoutSec: timeoutSec);
+                }
                 if (wasPaused) await Rq.PauseAsync(id);
                 await Aria.RemoveAsync(t.Gid, deleteFiles: false);
                 migrated++;

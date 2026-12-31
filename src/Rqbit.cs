@@ -19,7 +19,7 @@ public sealed class RqbitManager : IDisposable
 {
     private readonly Settings _s;
     private Process? _proc;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan }; // per-request CTS governs
     public int Port { get; private set; }
     public int ListenPort => _s.BtPort + 1;
     public string Secret { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));

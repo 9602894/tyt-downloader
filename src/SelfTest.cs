@@ -271,7 +271,7 @@ public static class SelfTest
             if (lt != null && lt.Total > 0 && lt.Completed >= lt.Total) break;
         }
         Check("legacy-aria2-bt-partial", partial > 0, $"partial={partial}");
-        var (migrated, kept) = await mgr.MigrateLegacyBtAsync(timeoutSec: 60);
+        var (migrated, kept) = await mgr.MigrateLegacyBtAsync(timeoutSec: 60, trackers: new[] { $"http://127.0.0.1:{tracker.Port}/announce" });
         Check("legacy-migration", migrated >= 1, $"migrated={migrated} kept={kept}");
         var afterMig = await mgr.ListAsync();
         var migTask = afterMig.FirstOrDefault(t => t.Engine == "rqbit" && t.InfoHash == infoHashHex);
