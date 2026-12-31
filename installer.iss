@@ -1,7 +1,7 @@
 ; tyt下载 installer (Inno Setup)
 ; Uninstall removes program files only; downloads and %APPDATA%\tyt-downloader data are kept.
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #ifndef CommitShort
   #define CommitShort "dev"

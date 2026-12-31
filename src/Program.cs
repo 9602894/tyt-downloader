@@ -11,6 +11,8 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length >= 1 && args[0] == "--add-firewall-rules")
+            return Firewall.RunElevatedSetup();
         if (args.Length >= 1 && args[0] == "--selftest")
             return SelfTest.Run(args.Length >= 2 ? args[1] : "selftest-out");
 
@@ -106,7 +108,8 @@ public static class Theme
 public sealed class MainForm : Form
 {
     private readonly Settings _s;
-    private Aria2Manager? _mgr;
+    private DownloadManager? _mgr;
+    private int _refreshCount;
     private readonly DataGridView _grid = new();
     private readonly Label _status = Theme.Lbl("", muted: true);
     private readonly Label _speedLbl = Theme.Lbl("", muted: true);
@@ -303,13 +306,22 @@ public sealed class MainForm : Form
         try
         {
             _status.Text = "正在启动下载引擎…";
-            _mgr = new Aria2Manager(_s);
+            _mgr = new DownloadManager(_s);
             await _mgr.StartAsync();
-            _status.Text = $"引擎就绪（aria2，{(_s.Extreme ? "极速" : "均衡")}模式）· 保存到 {_s.SaveDir}";
-            Log.Write($"ui ready startupMs={_mgr.StartupTime.TotalMilliseconds:0}");
+            _status.Text = $"引擎就绪（BT: rqbit / 直链: aria2，{(_s.Extreme ? "极速" : "均衡")}模式）· 保存到 {_s.SaveDir}";
+            Log.Write($"ui ready aria2Ms={_mgr.Aria.StartupTime.TotalMilliseconds:0} rqbitMs={_mgr.Rq.StartupTime.TotalMilliseconds:0} rqbitRunning={_mgr.Rq.Running}");
+            var (migrated, kept) = await _mgr.MigrateLegacyBtAsync();
+            if (migrated > 0)
+                _status.Text = $"已把 {migrated} 个旧 BT 任务迁移到新内核 rqbit 继续下载（半成品文件保留）";
+            else if (kept > 0)
+                _status.Text = $"{kept} 个旧 BT 任务迁移未成功，继续在旧引擎下载（看日志）";
             _timer.Start();
             _clipTimer.Start();
-            _ = Task.Run(async () => await PortMapping.TryMapAsync(_s.BtPort));
+            _ = Task.Run(async () =>
+            {
+                await PortMapping.TryMapAsync(_s.BtPort);
+                await PortMapping.TryMapAsync(_s.BtPort + 1);
+            });
             StartPipeListener();
             await RefreshTasksAsync();
             if (!string.IsNullOrWhiteSpace(_openArg))
@@ -367,6 +379,9 @@ public sealed class MainForm : Form
         {
             _tasks = await _mgr.ListAsync();
             RefreshGrid();
+            if (++_refreshCount % 15 == 0)
+                foreach (var t in _tasks.Where(t => t.IsBt && t.Status == "active"))
+                    Log.Write($"bt-sample engine={t.Engine} name={t.Name} peers={t.Connections} seeders={t.Seeders} seen={t.SeenPeers} speed={t.Speed} progress={t.Completed}/{t.Total}");
             long down = _tasks.Sum(t => t.Speed), up = _tasks.Sum(t => t.UploadSpeed);
             _speedLbl.Text = $"↓ {Format.Speed(down)}   ↑ {Format.Speed(up)}";
         }
@@ -411,13 +426,15 @@ public sealed class MainForm : Form
             it.Click += async (_, _) => await Safe(act);
             menu.Items.Add(it);
         }
-        Item("⚡ 加速（极速参数＋刷新 tracker＋继续）", async () =>
+        Item(t.Engine == "rqbit" ? "⚡ 加速（刷新 tracker 重新找种＋继续）" : "⚡ 加速（极速参数＋刷新 tracker＋继续）", async () =>
         {
             await _mgr!.AccelerateAsync(t);
-            _status.Text = "已对「" + t.Name + "」应用极速加速参数";
+            _status.Text = "已对「" + t.Name + "」应用加速（重新找种）";
         });
-        if (t.Status == "paused") Item("继续", () => _mgr!.ResumeAsync(t.Gid));
-        else Item("暂停", () => _mgr!.PauseAsync(t.Gid), t.Status is "active" or "waiting");
+        if (t.Status == "paused") Item("继续", () => _mgr!.ResumeAsync(t));
+        else Item("暂停", () => _mgr!.PauseAsync(t), t.Status is "active" or "waiting");
+        Item("发送到迅雷（外置，受迅雷审查）…", () => { SendTaskToXunlei(t); return Task.CompletedTask; },
+            t.Link != "");
         menu.Items.Add(new ToolStripSeparator());
         Item("打开文件", () => { OpenFile(t); return Task.CompletedTask; });
         Item("打开所在目录", () => { OpenDir(t); return Task.CompletedTask; });
@@ -426,11 +443,11 @@ public sealed class MainForm : Form
             if (t.Link != "") Clipboard.SetText(t.Link);
             return Task.CompletedTask;
         }, t.Link != "");
-        if (t.IsBt) Item("查看 / 选择文件…", async () => await ShowFileSelectAsync(t));
-        if (!t.IsBt) Item("添加备用链接（多源并行）…", async () =>
+        if (t.IsBt && t.Engine != "pending") Item("查看 / 选择文件…", async () => await ShowFileSelectAsync(t));
+        if (!t.IsBt && t.Engine == "aria2") Item("添加备用链接（多源并行）…", async () =>
         {
             var link = PromptText("添加备用链接", "同一文件的另一个 http/ftp 地址，会和现有源并行下载：");
-            if (!string.IsNullOrWhiteSpace(link)) await _mgr!.AddBackupUrisAsync(t.Gid, new[] { link });
+            if (!string.IsNullOrWhiteSpace(link)) await _mgr!.AddBackupUrisAsync(t, new[] { link });
         });
         menu.Items.Add(new ToolStripSeparator());
         Item("删除任务…", async () =>
@@ -438,7 +455,7 @@ public sealed class MainForm : Form
             var r = MessageBox.Show(this, $"删除任务「{t.Name}」？\n\n选「是」同时删除已下载文件，选「否」只删任务保留文件，选「取消」不删。",
                 "tyt下载", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
             if (r == DialogResult.Cancel) return;
-            await _mgr!.RemoveAsync(t.Gid, deleteFiles: r == DialogResult.Yes);
+            await _mgr!.RemoveAsync(t, deleteFiles: r == DialogResult.Yes);
         });
         menu.Show(at);
     }
@@ -476,7 +493,7 @@ public sealed class MainForm : Form
 
     private async Task ShowFileSelectAsync(TaskInfo t)
     {
-        var fresh = await _mgr!.StatusAsync(t.Gid) ?? t;
+        var fresh = await _mgr!.StatusAsync(t.Engine, t.Gid) ?? t;
         if (fresh.Files.Count == 0)
         {
             MessageBox.Show(this, "还没拿到种子文件列表（磁力需要先连上做种者获取信息），稍等再试。", "tyt下载");
@@ -500,7 +517,7 @@ public sealed class MainForm : Form
             for (int i = 0; i < list.Items.Count; i++)
                 if (list.GetItemChecked(i)) idx.Add(fresh.Files[i].index);
             if (idx.Count == 0) { MessageBox.Show(f, "至少选一个文件。", "tyt下载"); return; }
-            await Safe(() => _mgr.ChangeOptionAsync(t.Gid, new() { ["select-file"] = string.Join(",", idx) }));
+            await Safe(() => _mgr.SelectFilesAsync(t, idx));
             f.Close();
         };
         cancel.Click += (_, _) => f.Close();
@@ -559,55 +576,90 @@ public sealed class MainForm : Form
             using var dlg = new FolderBrowserDialog { SelectedPath = dirTxt.Text };
             if (dlg.ShowDialog(f) == DialogResult.OK) dirTxt.Text = dlg.SelectedPath;
         };
-        var chkSeq = Theme.Chk("顺序下载（边下边播，优先下开头）", _s.Sequential);
+        var chkSeq = Theme.Chk("顺序下载（边下边播；BT 内核默认顺序）", _s.Sequential);
         chkSeq.Location = new Point(16, 404);
-        var chkFirstLast = Theme.Chk("首尾块优先", _s.FirstLast);
-        chkFirstLast.Location = new Point(300, 404);
+        var chkFirstLast = Theme.Chk("首尾块优先（仅直链/旧任务）", _s.FirstLast);
+        chkFirstLast.Location = new Point(340, 404);
         var backupLbl = Theme.Lbl("备用链接 / Web Seed（可选，同一文件的 http 地址，多源并行加速）：", muted: true);
         backupLbl.Location = new Point(16, 436);
         var backupTxt = Theme.Txt(); backupTxt.Location = new Point(16, 462); backupTxt.Width = 630;
-        var ok = Theme.Btn("开始下载", primary: true); ok.Location = new Point(470, 500);
+        var ok = Theme.Btn("开始下载", primary: true); ok.Location = new Point(360, 500);
+        var btnXunlei = Theme.Btn("发送到迅雷…"); btnXunlei.Location = new Point(458, 500);
         var cancel = Theme.Btn("取消"); cancel.Location = new Point(568, 500);
+        btnXunlei.Click += (_, _) =>
+        {
+            var links = txt.Text.Split('\n').Select(x => x.Trim()).Where(x => x != "").ToList();
+            if (chosenFile != null && chosenFile.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
+                SendToXunleiWithWarning(null, chosenFile);
+            else if (links.Count > 0) SendToXunleiWithWarning(links[0], null);
+            else MessageBox.Show(f, "先粘贴链接或选择种子文件，再发送到迅雷。", "tyt下载");
+        };
         ok.Click += async (_, _) =>
         {
-            ok.Enabled = false;
-            try
+            var backups = backupTxt.Text.Trim() == "" ? null : new[] { backupTxt.Text.Trim() };
+            var links = txt.Text.Split('\n').Select(x => x.Trim()).Where(x => x != "").ToList();
+            if (links.Count == 0 && chosenFile == null)
             {
-                var backups = backupTxt.Text.Trim() == "" ? null : new[] { backupTxt.Text.Trim() };
-                var links = txt.Text.Split('\n').Select(x => x.Trim()).Where(x => x != "").ToList();
-                foreach (var link in links)
-                    await _mgr!.AddLinkAsync(link, dirTxt.Text.Trim(), chkSeq.Checked, chkFirstLast.Checked, backups);
-                if (chosenFile != null)
-                {
-                    var bytes = File.ReadAllBytes(chosenFile);
-                    if (chosenFile.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string? select = null;
-                        if (torrentFiles.Count > 1)
-                        {
-                            var idx = new List<int>();
-                            for (int i = 0; i < fileList.Items.Count; i++)
-                                if (fileList.GetItemChecked(i)) idx.Add(i + 1);
-                            if (idx.Count == 0) throw new InvalidOperationException("至少勾选一个文件。");
-                            if (idx.Count < torrentFiles.Count) select = string.Join(",", idx);
-                        }
-                        await _mgr!.AddTorrentAsync(bytes, dirTxt.Text.Trim(), chkSeq.Checked, chkFirstLast.Checked, selectFile: select);
-                    }
-                    else await _mgr!.AddMetalinkAsync(bytes, dirTxt.Text.Trim());
-                }
-                if (links.Count == 0 && chosenFile == null)
-                    throw new InvalidOperationException("先粘贴链接或选择种子文件。");
-                f.Close();
-                await RefreshTasksAsync();
+                MessageBox.Show(f, "先粘贴链接或选择种子文件。", "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
+            // validate up front so bad links fail here, not silently in background
+            try { foreach (var link in links) Links.EnsureSupported(link); }
             catch (Exception ex)
             {
                 MessageBox.Show(f, ex.Message, "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                ok.Enabled = true;
+                return;
             }
+            bool isBt = chosenFile != null && chosenFile.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)
+                        || links.Any(l => Links.Classify(Links.Decode(l)) is "magnet" or "torrent-url");
+            string saveDir = dirTxt.Text.Trim();
+            bool seq = chkSeq.Checked, fl = chkFirstLast.Checked;
+            var file = chosenFile;
+            var select0 = new List<int>();
+            if (torrentFiles.Count > 1)
+            {
+                for (int i = 0; i < fileList.Items.Count; i++)
+                    if (fileList.GetItemChecked(i)) select0.Add(i);
+                if (select0.Count == 0)
+                {
+                    MessageBox.Show(f, "至少勾选一个文件。", "tyt下载");
+                    return;
+                }
+            }
+            f.Close();
+            if (isBt) await EnsureFirewallPromptAsync();
+            _status.Text = "正在添加任务（磁力需要先获取种子信息）…";
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    foreach (var link in links)
+                        await _mgr!.AddLinkAsync(link, saveDir, seq, fl, backups);
+                    if (file != null)
+                    {
+                        var bytes = File.ReadAllBytes(file);
+                        if (file.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
+                            await _mgr!.AddTorrentAsync(bytes, saveDir,
+                                select0.Count > 0 && select0.Count < torrentFiles.Count ? select0 : null);
+                        else await _mgr!.AddMetalinkAsync(bytes, saveDir);
+                    }
+                    BeginInvoke(async () =>
+                    {
+                        _status.Text = "任务已添加";
+                        await RefreshTasksAsync();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("add task failed: " + ex.Message);
+                    BeginInvoke(() => MessageBox.Show(this, "添加任务失败：" + ex.Message,
+                        "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Warning));
+                }
+            });
+            await RefreshTasksAsync();
         };
         cancel.Click += (_, _) => f.Close();
-        f.Controls.AddRange(new Control[] { lbl, txt, btnFile, fileLbl, fileList, dirLbl, dirTxt, btnDir, chkSeq, chkFirstLast, backupLbl, backupTxt, ok, cancel });
+        f.Controls.AddRange(new Control[] { lbl, txt, btnFile, fileLbl, fileList, dirLbl, dirTxt, btnDir, chkSeq, chkFirstLast, backupLbl, backupTxt, ok, btnXunlei, cancel });
         f.ShowDialog(this);
     }
 
@@ -633,7 +685,10 @@ public sealed class MainForm : Form
         {
             var bytes = File.ReadAllBytes(path);
             if (path.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
-                await _mgr.AddTorrentAsync(bytes, _s.SaveDir, _s.Sequential, _s.FirstLast);
+            {
+                await EnsureFirewallPromptAsync();
+                await _mgr.AddTorrentAsync(bytes, _s.SaveDir);
+            }
             else if (path.EndsWith(".meta4", StringComparison.OrdinalIgnoreCase) ||
                      path.EndsWith(".metalink", StringComparison.OrdinalIgnoreCase))
                 await _mgr.AddMetalinkAsync(bytes, _s.SaveDir);
@@ -641,6 +696,51 @@ public sealed class MainForm : Form
             await RefreshTasksAsync();
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "tyt下载"); }
+    }
+
+    private void SendTaskToXunlei(TaskInfo t) => SendToXunleiWithWarning(t.Link, null);
+
+    private void SendToXunleiWithWarning(string? link, string? torrentPath)
+    {
+        var exe = Xunlei.Detect();
+        if (exe == null)
+        {
+            MessageBox.Show(this, "未检测到迅雷。请先安装迅雷，或继续用本程序下载（不受审查）。",
+                "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        var r = MessageBox.Show(this,
+            "把这个任务发送到迅雷下载？\n\n该任务将走迅雷，受其审查与账号规则（本程序自己的下载不受审查）。",
+            "tyt下载", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (r != DialogResult.Yes) return;
+        var (ok, msg) = Xunlei.Send(link, torrentPath, exe);
+        _status.Text = msg;
+        if (!ok) MessageBox.Show(this, msg, "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    /// <summary>First BT task: offer one-time firewall elevation. Refusal is explicit.</summary>
+    private async Task EnsureFirewallPromptAsync()
+    {
+        if (_s.FirewallGranted) return;
+        var (all, _) = Firewall.Status();
+        if (all) { _s.FirewallGranted = true; _s.Save(); return; }
+        if (_s.FirewallAsked) return;
+        _s.FirewallAsked = true; _s.Save();
+        var r = MessageBox.Show(this,
+            "磁力下载需要别人能连进来。Windows 防火墙现在会挡住入站连接，这是没速度的主要原因。\n\n" +
+            "点「是」会弹出一次管理员确认，给本程序和下载引擎放行入站连接（只加防火墙规则）。\n" +
+            "点「否」也能下载，但能连上的做种者会少很多，速度受影响。之后可在设置页再放行。",
+            "tyt下载 · 防火墙放行", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+        if (r != DialogResult.Yes)
+        {
+            _status.Text = "未放行防火墙：入站连接受限，磁力速度会受影响（设置页可再放行）";
+            Log.Write("firewall prompt declined by user");
+            return;
+        }
+        var (ok, msg) = await Firewall.RequestElevationAsync();
+        _s.FirewallGranted = ok; _s.Save();
+        _status.Text = msg;
+        if (!ok) MessageBox.Show(this, msg, "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     private void CheckClipboard()
@@ -684,7 +784,7 @@ public sealed class MainForm : Form
         }
 
         AddLbl("加速模式"); y += 26;
-        var rbExtreme = new RadioButton { Text = "极速（默认）：16 连接分段＋多源并行＋200 peers＋大 tracker 列表", Checked = _s.Extreme, AutoSize = true, ForeColor = Theme.Text, Font = Theme.FontMain, Location = new Point(16, y) };
+        var rbExtreme = new RadioButton { Text = "极速（默认）：16 连接分段＋多源并行＋BT 300 peers＋大 tracker 列表", Checked = _s.Extreme, AutoSize = true, ForeColor = Theme.Text, Font = Theme.FontMain, Location = new Point(16, y) };
         y += 28;
         var rbBalanced = new RadioButton { Text = "均衡：按下面连接数，占用更少", Checked = !_s.Extreme, AutoSize = true, ForeColor = Theme.Text, Font = Theme.FontMain, Location = new Point(16, y) };
         f.Controls.AddRange(new Control[] { rbExtreme, rbBalanced });
@@ -706,7 +806,7 @@ public sealed class MainForm : Form
         AddLbl("做种比例上限（如 1.0）");
         var numRatio = AddNum((decimal)_s.SeedRatio, 0, 100); numRatio.DecimalPlaces = 2; numRatio.Increment = 0.1m; y += 36;
         AddLbl("做种时间上限 分钟（0 = 不限）"); var numSeedMin = AddNum(_s.SeedMinutes, 0, 100000); y += 36;
-        AddLbl("BT 监听端口"); var numPort = AddNum(_s.BtPort, 1024, 65535); y += 40;
+        AddLbl("BT 监听端口（新内核用此端口+1）"); var numPort = AddNum(_s.BtPort, 1024, 65535); y += 40;
 
         var chkSeq = Theme.Chk("顺序下载（边下边播）默认开", _s.Sequential); chkSeq.Location = new Point(16, y); y += 30;
         var chkMirror = Theme.Chk("GitHub 链接镜像加速（镜像与原链接并行下载）", _s.GithubMirror); chkMirror.Location = new Point(16, y); y += 30;
@@ -734,11 +834,32 @@ public sealed class MainForm : Form
         var portLbl = Theme.Lbl("端口映射（UPnP/NAT-PMP）：" + PortMapping.Status, muted: true);
         portLbl.Location = new Point(16, y); portLbl.MaximumSize = new Size(590, 0); portLbl.AutoSize = true;
         f.Controls.Add(portLbl);
-        y += 52;
-        var note = Theme.Lbl("说明：本工具是纯本地下载，没有账号、没有云端审查，也没有迅雷那种服务器加速/离线下载。\n速度取决于源站和做种者：极速模式把连接数、多源、tracker 都拉满，但没人做种的磁力依然没速度。", muted: true);
+        y += 40;
+        var (fwAll, fwDetail) = Firewall.Status();
+        var fwLbl = Theme.Lbl("防火墙入站放行：" + fwDetail, muted: true);
+        fwLbl.Location = new Point(16, y); fwLbl.MaximumSize = new Size(420, 0); fwLbl.AutoSize = true;
+        var btnFw = Theme.Btn(fwAll ? "重新放行" : "防火墙放行（管理员确认）");
+        btnFw.Location = new Point(440, y - 6);
+        btnFw.Click += async (_, _) =>
+        {
+            btnFw.Enabled = false;
+            var (ok, msg) = await Firewall.RequestElevationAsync();
+            _s.FirewallGranted = ok; _s.FirewallAsked = true; _s.Save();
+            fwLbl.Text = "防火墙入站放行：" + Firewall.Status().detail;
+            MessageBox.Show(f, msg, "tyt下载");
+            btnFw.Enabled = true;
+        };
+        f.Controls.AddRange(new Control[] { fwLbl, btnFw });
+        y += 44;
+        var xlExe = Xunlei.Detect();
+        var xlLbl = Theme.Lbl("迅雷（外置发送）：" + (xlExe ?? "未检测到迅雷"), muted: true);
+        xlLbl.Location = new Point(16, y); xlLbl.MaximumSize = new Size(590, 0); xlLbl.AutoSize = true;
+        f.Controls.Add(xlLbl);
+        y += 36;
+        var note = Theme.Lbl("说明：磁力/种子走 rqbit 内核（uTP/DHT/IPv6），直链走 aria2。纯本地下载，没有账号、没有云端审查，\n也没有迅雷那种服务器加速/离线下载。速度取决于源站和做种者，没人做种的磁力依然没速度。\n「发送到迅雷」是把任务交给本机已装的迅雷，那个任务受迅雷审查。", muted: true);
         note.Location = new Point(16, y); note.Font = Theme.FontSmall;
         f.Controls.Add(note);
-        y += 56;
+        y += 68;
         var ok = Theme.Btn("保存", primary: true); ok.Location = new Point(430, y);
         var cancel = Theme.Btn("取消"); cancel.Location = new Point(518, y);
         ok.Click += async (_, _) =>
@@ -807,7 +928,7 @@ public sealed class MainForm : Form
 
     private void ShowAbout()
     {
-        using var f = new Form { Text = "关于 tyt下载", Width = 560, Height = 420, MinimizeBox = false, MaximizeBox = false };
+        using var f = new Form { Text = "关于 tyt下载", Width = 580, Height = 470, MinimizeBox = false, MaximizeBox = false };
         Theme.StyleForm(f);
         var title = Theme.Lbl("tyt下载", title: true); title.Location = new Point(20, 16);
         var body = Theme.Lbl(
@@ -819,19 +940,22 @@ public sealed class MainForm : Form
             "ed2k 与 m3u8 分片合并暂不支持（界面会明确提示）。\n\n" +
             "没有迅雷的服务器加速/离线下载，速度取决于源和做种者。\n" +
             "极速模式 = 16 连接分段＋多源并行＋GitHub 镜像并行\n" +
-            "＋大批公共 tracker＋DHT/PEX/本地发现＋端口映射。\n\n" +
-            "下载引擎：官方 aria2 1.37.0（GPL-2.0-or-later）随包内置，\n" +
+            "＋大批公共 tracker＋DHT/PEX/本地发现＋端口映射＋防火墙放行。\n\n" +
+            "BT/磁力引擎：官方 rqbit 9.1.0（Apache-2.0）随包内置，\n" +
+            "许可证与源码链接在安装目录 rqbit 文件夹。\n" +
+            "直链引擎：官方 aria2 1.37.0（GPL-2.0-or-later）随包内置，\n" +
             "许可证与源码链接在安装目录 aria2 文件夹。\n" +
-            "界面架构参考 Motrix（MIT）。\n\n" +
+            "「发送到迅雷」只拉起本机已装的迅雷，不打包迅雷任何组件；\n" +
+            "发送过去的任务受迅雷审查。界面架构参考 Motrix（MIT）。\n\n" +
             $"日志：{AppPaths.LogFile}\n" +
             $"数据：{AppPaths.DataDir}（卸载不删下载文件和任务数据）");
         body.Location = new Point(20, 56);
         body.Font = Theme.FontMain;
         var btnOpen = Theme.Btn("打开发布页", primary: true);
-        btnOpen.Location = new Point(20, 356);
+        btnOpen.Location = new Point(20, 406);
         btnOpen.Click += (_, _) => Process.Start(new ProcessStartInfo(Program.ReleaseUrl) { UseShellExecute = true });
         var btnClose = Theme.Btn("关闭");
-        btnClose.Location = new Point(150, 356);
+        btnClose.Location = new Point(150, 406);
         btnClose.Click += (_, _) => f.Close();
         f.Controls.AddRange(new Control[] { title, body, btnOpen, btnClose });
         f.ShowDialog(this);

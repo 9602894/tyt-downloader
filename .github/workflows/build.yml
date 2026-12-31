@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -30,7 +30,7 @@ jobs:
             -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:EnableCompressionInSingleFile=true `
             -p:SatelliteResourceLanguages=en -p:DebugType=none -p:DebugSymbols=false `
-            -p:InformationalVersion="1.0.0+$env:GITHUB_SHA" -o publish
+            -p:InformationalVersion="1.1.0+$env:GITHUB_SHA" -o publish
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item publish/tyt-downloader.exe | Select-Object Name, Length
 
@@ -58,6 +58,28 @@ jobs:
           & publish/aria2/aria2c.exe --version | Select-Object -First 1
           Get-ChildItem publish -Recurse | Select-Object FullName, Length
 
+      - name: Bundle official rqbit 9.1.0 (verify SHA-256)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/ikatson/rqbit/releases/download/v9.1.0/rqbit.exe"
+          Invoke-WebRequest -Uri $url -OutFile rqbit.exe
+          $hash = (Get-FileHash rqbit.exe -Algorithm SHA256).Hash.ToLower()
+          Write-Host "rqbit.exe sha256=$hash"
+          if ($hash -ne "9fb0c0dbe63ea7ca04611039e0244e570d115e79d3a0d4ac2bba22b9d80f3cbc") {
+            Write-Error "rqbit checksum mismatch"; exit 1
+          }
+          New-Item -ItemType Directory -Force publish/rqbit | Out-Null
+          Copy-Item rqbit.exe publish/rqbit/
+          Invoke-WebRequest -Uri "https://raw.githubusercontent.com/ikatson/rqbit/v9.1.0/LICENSE" -OutFile publish/rqbit/LICENSE
+          @"
+          rqbit 9.1.0 official Windows binary, bundled unmodified. BT/magnet engine.
+          License: Apache-2.0 (see LICENSE in this folder).
+          Source code: https://github.com/ikatson/rqbit
+          Release: https://github.com/ikatson/rqbit/releases/tag/v9.1.0
+          "@ | Set-Content publish/rqbit/SOURCE.txt -Encoding UTF8
+          & publish/rqbit/rqbit.exe --version
+          Get-ChildItem publish/rqbit | Select-Object Name, Length
+
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |
@@ -82,9 +104,11 @@ jobs:
           if (-not (Test-Path "$installDir/tyt-downloader.exe")) { Write-Error "installed exe missing"; exit 1 }
           if (-not (Test-Path "$installDir/aria2/aria2c.exe")) { Write-Error "bundled aria2 missing"; exit 1 }
           if (-not (Test-Path "$installDir/aria2/COPYING")) { Write-Error "aria2 license missing"; exit 1 }
+          if (-not (Test-Path "$installDir/rqbit/rqbit.exe")) { Write-Error "bundled rqbit missing"; exit 1 }
+          if (-not (Test-Path "$installDir/rqbit/LICENSE")) { Write-Error "rqbit license missing"; exit 1 }
           Get-ChildItem $installDir -Recurse | Select-Object FullName, Length
 
-      - name: Self-test installed app (http accel proof, BT magnet, select-file, restart, no residual)
+      - name: Self-test installed app (http accel, rqbit magnet/select/migration, public probe, restart, no residual)
         shell: pwsh
         env:
           TYT_DOWNLOADER_DATA: ${{ github.workspace }}\selftest-data
@@ -98,6 +122,7 @@ jobs:
             Get-Content selftest-data/logs/download.log -ErrorAction SilentlyContinue | Select-Object -Last 40
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             Get-Process aria2c -ErrorAction SilentlyContinue | Stop-Process -Force
+            Get-Process rqbit -ErrorAction SilentlyContinue | Stop-Process -Force
             exit 1
           }
           $sw.Stop()
@@ -108,14 +133,16 @@ jobs:
             Get-Content selftest-data/logs/download.log -ErrorAction SilentlyContinue | Select-Object -Last 40
             Write-Host "--- aria2.log ---"
             Get-Content selftest-data/logs/aria2.log -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Write-Host "--- rqbit.log ---"
+            Get-Content selftest-data/logs/rqbit.log -ErrorAction SilentlyContinue | Select-Object -Last 40
             Write-Error "selftest failed"; exit 1
           }
           if (-not (Select-String -Path selftest-out/selftest-result.txt -Pattern "ALL PASS" -Quiet)) {
             Write-Error "selftest did not report ALL PASS"; exit 1
           }
-          $left = Get-Process aria2c -ErrorAction SilentlyContinue
-          if ($left) { Write-Error "aria2c residual process after selftest"; $left | Format-Table; exit 1 }
-          Write-Host "no aria2c residual"
+          $left = Get-Process aria2c, rqbit -ErrorAction SilentlyContinue
+          if ($left) { Write-Error "engine residual process after selftest"; $left | Format-Table; exit 1 }
+          Write-Host "no aria2c/rqbit residual"
 
       - name: GUI smoke test installed app (launch, screenshot, graceful close, no residual)
         shell: pwsh
@@ -157,9 +184,9 @@ jobs:
           if (-not $p.WaitForExit(20000)) { Write-Error "app did not exit on close (hang)"; Stop-Process -Id $p.Id -Force; exit 1 }
           Write-Host "app exit code=$($p.ExitCode)"
           Start-Sleep -Seconds 2
-          $left = Get-Process aria2c -ErrorAction SilentlyContinue
-          if ($left) { Write-Error "aria2c residual after GUI close"; $left | Format-Table; exit 1 }
-          Write-Host "no aria2c residual after GUI close"
+          $left = Get-Process aria2c, rqbit -ErrorAction SilentlyContinue
+          if ($left) { Write-Error "engine residual after GUI close"; $left | Format-Table; exit 1 }
+          Write-Host "no aria2c/rqbit residual after GUI close"
           Get-Content gui-data/logs/download.log -ErrorAction SilentlyContinue
 
       - name: Upload test evidence
@@ -181,18 +208,21 @@ jobs:
           $beijing = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
             [DateTime]::UtcNow, 'China Standard Time')
           $short = $env:GITHUB_SHA.Substring(0, 6)
-          $tag = "v1.0.0-" + $beijing.ToString("yyyy-MM-dd-HHmmss") + "-" + $short
+          $tag = "v1.1.0-" + $beijing.ToString("yyyy-MM-dd-HHmmss") + "-" + $short
           $title = "tyt下载 " + $beijing.ToString("yyyy-MM-dd HH:mm") + " ($short)"
           $accel = (Select-String -Path selftest-out/selftest-result.txt -Pattern "accel-multi-faster").Line
+          $probe = (Select-String -Path selftest-out/selftest-result.txt -Pattern "public-probe-peers").Line
           $notes = @"
           类似迅雷的本地下载工具：磁力、.torrent、http/https/ftp、metalink、thunder/qqdl/flashget 解码。
           无账号、无云端哈希审查。没有迅雷的服务器加速/离线下载，速度取决于源和做种者。
-          极速模式默认开：16 连接分段、多源并行、GitHub 镜像并行、大批公共 tracker、DHT/PEX/本地发现、端口映射。
+          v2：BT/磁力换 rqbit 内核（uTP/DHT/IPv6/PEX），首次下磁力会提示一次防火墙放行（v1 没放行是没速度主因）；
+          旧版 BT 任务自动迁移到新内核续下，半成品文件保留；新增「发送到迅雷」（外置拉起本机迅雷，那个任务受迅雷审查）。
+          极速模式默认开：16 连接分段、多源并行、GitHub 镜像并行、大批公共 tracker、端口映射。
           ed2k 与 m3u8 分片合并暂不支持，界面会明确提示。
 
-          引擎：官方 aria2 1.37.0 随包内置（GPL-2.0-or-later，许可证在安装目录 aria2 文件夹）。
+          引擎：官方 rqbit 9.1.0（Apache-2.0，BT/磁力）+ 官方 aria2 1.37.0（GPL-2.0-or-later，直链）随包内置，许可证在安装目录对应文件夹。不打包任何迅雷组件。
           提交：$env:GITHUB_SHA
-          CI 自测（安装后真启动）：HTTP 下载/暂停继续/哈希、加速对比（$accel）、本地做种磁力下载、文件选择、重启恢复、关闭无残留、界面截图，全部通过才发版。
+          CI 自测（安装后真启动）：HTTP 下载/暂停继续/哈希、加速对比（$accel）、rqbit 本地做种磁力下载/文件选择/暂停继续、旧任务迁移续下、公开 Debian 种子探活（$probe）、重启恢复、关闭无残留、界面截图，全部通过才发版。
           "@
           gh release create $tag "dist/tyt-downloader-setup-$short.exe" --title $title --notes $notes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

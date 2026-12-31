@@ -40,6 +40,20 @@ public static class AppPaths
             return Path.Combine(ExeDir, "aria2", "aria2c.exe");
         }
     }
+    public static string RqbitExe
+    {
+        get
+        {
+            foreach (var p in new[]
+            {
+                Path.Combine(ExeDir, "rqbit", "rqbit.exe"),
+                Path.Combine(ExeDir, "rqbit.exe"),
+            })
+                if (File.Exists(p)) return p;
+            return Path.Combine(ExeDir, "rqbit", "rqbit.exe");
+        }
+    }
+    public static string AppExe => Environment.ProcessPath ?? Path.Combine(ExeDir, "tyt-downloader.exe");
 }
 
 public static class Log
@@ -76,7 +90,9 @@ public sealed class Settings
     public bool ClipboardWatch { get; set; } = true;
     public bool GithubMirror { get; set; } = true;
     public bool FileAssoc { get; set; } = false;
-    public int BtPort { get; set; } = 51413;
+    public int BtPort { get; set; } = 51413;      // aria2 legacy BT port; rqbit uses BtPort+1
+    public bool FirewallGranted { get; set; } = false;
+    public bool FirewallAsked { get; set; } = false;
     public List<string> Trackers { get; set; } = new();
 
     private static string FilePath => Path.Combine(AppPaths.DataDir, "settings.json");
@@ -274,7 +290,10 @@ public static class Trackers
 
 public sealed class TaskInfo
 {
-    public string Gid = "";
+    public string Gid = "";           // aria2 gid, or rqbit numeric id as string, or pending key
+    public string Engine = "aria2";   // aria2 | rqbit | pending
+    public string InfoHash = "";
+    public int SeenPeers;
     public string Status = "";        // active waiting paused complete error removed
     public string Name = "";
     public long Total, Completed, Speed, UploadSpeed;
@@ -284,7 +303,7 @@ public sealed class TaskInfo
     public string Link = "";
     public bool IsBt;
     public List<string> FollowedBy = new();
-    public List<(int index, string path, long length, bool selected)> Files = new();
+    public List<(int index, string path, long length, bool selected, long completed)> Files = new();
     public double Progress => Total > 0 ? (double)Completed / Total : 0;
     public string Eta => Speed > 0 && Total > Completed
         ? Format.Time((Total - Completed) / Speed) : (Status == "complete" ? "已完成" : "--");
@@ -349,7 +368,7 @@ public sealed class Aria2Manager : IDisposable
         ["enable-http-pipelining"] = "true",
         ["uri-selector"] = "adaptive",
         ["bt-max-peers"] = "200",
-        ["bt-request-peer-speed-limit"] = "0",
+        ["bt-request-peer-speed-limit"] = "500K",
         ["lowest-speed-limit"] = "5K",
         ["timeout"] = "30",
         ["connect-timeout"] = "10",
@@ -365,6 +384,7 @@ public sealed class Aria2Manager : IDisposable
         ["disk-cache"] = "16M",
         ["enable-http-pipelining"] = "true",
         ["bt-max-peers"] = "55",
+        ["bt-request-peer-speed-limit"] = "50K",
         ["lowest-speed-limit"] = "0",
         ["timeout"] = "60",
         ["connect-timeout"] = "15",
@@ -388,9 +408,10 @@ public sealed class Aria2Manager : IDisposable
             "--allow-overwrite=false", "--always-resume=true",
             $"--save-session={session}", "--save-session-interval=5", "--force-save=true",
             $"--max-concurrent-downloads={Math.Clamp(_s.MaxConcurrent, 1, 20)}",
-            "--enable-dht=true", "--enable-dht6=false", "--enable-peer-exchange=true",
+            "--enable-dht=true", "--enable-dht6=true", "--enable-peer-exchange=true",
             "--bt-enable-lpd=true", $"--listen-port={_s.BtPort}", $"--dht-listen-port={_s.BtPort}",
             $"--dht-file-path={Path.Combine(AppPaths.DataDir, "dht.dat")}",
+            $"--dht-file-path6={Path.Combine(AppPaths.DataDir, "dht6.dat")}",
             "--bt-save-metadata=true", "--bt-load-saved-metadata=true",
             $"--seed-ratio={_s.SeedRatio:0.##}",
             "--check-integrity=false", "--bt-hash-check-seed=true",
@@ -567,7 +588,7 @@ public sealed class Aria2Manager : IDisposable
                 var path = S(f, "path");
                 bool sel = S(f, "selected") == "true";
                 int idx = (int)L(f, "index");
-                t.Files.Add((idx, path, L(f, "length"), sel));
+                t.Files.Add((idx, path, L(f, "length"), sel, L(f, "completedLength")));
                 if (t.Path == "" && path != "") t.Path = path;
                 if (t.Link == "" && f.TryGetProperty("uris", out var uris) && uris.GetArrayLength() > 0)
                     t.Link = S(uris[0], "uri");
@@ -721,6 +742,23 @@ public static class TorrentFile
         }
         else files.Add((name, (long)info["length"]));
         return (name, files);
+    }
+    public static string InfoHashHex(byte[] data)
+    {
+        int pos = 0;
+        // walk top-level dict to find raw span of "info" value
+        if ((char)data[pos] != 'd') throw new InvalidOperationException("not a torrent");
+        pos++;
+        while ((char)data[pos] != 'e')
+        {
+            var key = Str(Read(data, ref pos));
+            int start = pos;
+            Read(data, ref pos);
+            if (key == "info")
+                return Convert.ToHexString(
+                    System.Security.Cryptography.SHA1.HashData(data.AsSpan(start, pos - start))).ToLowerInvariant();
+        }
+        throw new InvalidOperationException("torrent has no info dict");
     }
     private static string Str(object o) => Encoding.UTF8.GetString((byte[])o);
     private static object Read(byte[] b, ref int pos)

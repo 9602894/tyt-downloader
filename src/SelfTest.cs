@@ -3,12 +3,15 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace TytDownloader;
 
 /// <summary>
-/// CI self-test: drives the real packaged app code paths (Aria2Manager + bundled aria2c.exe).
-/// Local throttled HTTP server, local BT tracker + second aria2 seeding, restart recovery.
+/// CI self-test: drives the real packaged app code paths (DownloadManager facade +
+/// bundled aria2c.exe for http, bundled rqbit.exe for BT/magnet).
+/// Local throttled HTTP server, local tracker + seeding aria2, legacy migration,
+/// restart recovery, and a public Debian torrent peer probe.
 /// </summary>
 public static class SelfTest
 {
@@ -16,7 +19,7 @@ public static class SelfTest
     private static int _fail;
     private static string _outDir = "";
     public static Process? SeedProc;
-    public static Aria2Manager? CurrentMgr;
+    public static DownloadManager? CurrentMgr;
 
     private static void Check(string name, bool ok, string detail = "")
     {
@@ -47,17 +50,23 @@ public static class SelfTest
     private static string Hash(byte[] b) => Convert.ToHexString(SHA256.HashData(b));
     private static string HashFile(string p) => Hash(File.ReadAllBytes(p));
 
-    private static async Task<bool> WaitComplete(Aria2Manager m, string gid, int timeoutSec)
+    private static (string engine, string gid) SplitKey(string key)
     {
+        var i = key.IndexOf(':');
+        return (key[..i], key[(i + 1)..]);
+    }
+
+    private static async Task<bool> WaitComplete(DownloadManager m, string key, int timeoutSec)
+    {
+        var (engine, gid) = SplitKey(key);
         var sw = Stopwatch.StartNew();
         while (sw.Elapsed.TotalSeconds < timeoutSec)
         {
-            var t = await m.StatusAsync(gid);
+            var t = await m.StatusAsync(engine, gid);
             if (t == null) return false;
-            if (t.Status == "error") { Log.Write("task error gid=" + gid); return false; }
-            if (t.FollowedBy.Count > 0) gid = t.FollowedBy[0]; // magnet metadata -> real task
+            if (t.Status == "error") { Log.Write("task error " + key); return false; }
+            if (t.FollowedBy.Count > 0) gid = t.FollowedBy[0]; // aria2 magnet metadata -> real task
             else if (t.Status == "complete") return true;
-            // BT finished downloading but seeding: aria2 keeps status=active
             else if (t.IsBt && t.Total > 0 && t.Completed >= t.Total) return true;
             await Task.Delay(400);
         }
@@ -84,6 +93,23 @@ public static class SelfTest
         catch (UnsupportedLinkException ex) { Check("m3u8-unsupported-msg", ex.Message.Contains("暂不支持")); }
         Check("builtin-trackers", Trackers.Builtin.Length >= 20, $"count={Trackers.Builtin.Length}");
 
+        // ---------- unit: xunlei handoff + firewall commands ----------
+        var xlUrl = Xunlei.BuildThunderUrl("magnet:?xt=urn:btih:ABC&dn=x");
+        Check("xunlei-thunder-url-roundtrip",
+            xlUrl.StartsWith("thunder://") && Links.Decode(xlUrl) == "magnet:?xt=urn:btih:ABC&dn=x", xlUrl);
+        var (xlOk, xlMsg) = Xunlei.Send("magnet:?xt=urn:btih:ABC", exeOverride: "");
+        Check("xunlei-not-installed-msg", !xlOk && xlMsg.Contains("未检测到迅雷"), xlMsg);
+        Check("xunlei-detect-no-crash", true, "detected=" + (Xunlei.Detect() ?? "null"));
+        var fwCmds = Firewall.BuildAddCommands(new[]
+            { @"C:\app\tyt-downloader.exe", @"C:\app\aria2\aria2c.exe", @"C:\app\rqbit\rqbit.exe" });
+        Check("firewall-commands", fwCmds.Count == 3 && fwCmds.All(c =>
+            c.Contains("dir=in") && c.Contains("action=allow") && c.Contains("protocol=any")
+            && c.Contains("program=")), string.Join(" | ", fwCmds));
+        var fwStatus = Firewall.Status();
+        Check("firewall-status-detect", fwStatus.detail.Contains("放行"), fwStatus.detail);
+        Check("rqbit-exe-bundled", File.Exists(AppPaths.RqbitExe), AppPaths.RqbitExe);
+        Check("aria2-exe-bundled", File.Exists(AppPaths.Aria2Exe), AppPaths.Aria2Exe);
+
         // ---------- local HTTP server (range + per-connection throttle) ----------
         var work = Path.Combine(Path.GetFullPath(outDir), "work");
         Directory.CreateDirectory(work);
@@ -101,52 +127,55 @@ public static class SelfTest
             SaveDir = Path.Combine(work, "dl"),
             Mode = "extreme", GithubMirror = false, ClipboardWatch = false,
         };
-        var mgr = new Aria2Manager(settings); CurrentMgr = mgr;
+        var mgr = new DownloadManager(settings); CurrentMgr = mgr;
         await mgr.StartAsync();
-        Check("aria2-start", mgr.Running, $"pid={mgr.ProcessId} startupMs={mgr.StartupTime.TotalMilliseconds:0}");
-        Check("cold-start-under-10s", mgr.StartupTime.TotalSeconds < 10, $"{mgr.StartupTime.TotalMilliseconds:0}ms");
+        Check("aria2-start", mgr.Aria.Running, $"pid={mgr.Aria.ProcessId} startupMs={mgr.Aria.StartupTime.TotalMilliseconds:0}");
+        Check("rqbit-start", mgr.Rq.Running, $"pid={mgr.Rq.ProcessId} startupMs={mgr.Rq.StartupTime.TotalMilliseconds:0}");
+        Check("cold-start-under-10s", mgr.Aria.StartupTime.TotalSeconds < 10 && mgr.Rq.StartupTime.TotalSeconds < 10,
+            $"aria2={mgr.Aria.StartupTime.TotalMilliseconds:0}ms rqbit={mgr.Rq.StartupTime.TotalMilliseconds:0}ms");
 
-        // HTTP download + pause/resume + hash
-        server.ThrottleBytesPerSec = 256 * 1024; // per connection; limit split so it cannot finish before pause
-        var gid = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/a.bin", paused: true);
-        await mgr.ChangeOptionAsync(gid, new() { ["split"] = "2", ["max-connection-per-server"] = "2" });
-        await mgr.ResumeAsync(gid);
+        // HTTP download + pause/resume + hash (via facade routing to aria2)
+        server.ThrottleBytesPerSec = 256 * 1024;
+        var key = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/a.bin", paused: true);
+        var gid = SplitKey(key).gid;
+        Check("http-routed-aria2", key.StartsWith("aria2:"), key);
+        await mgr.Aria.ChangeOptionAsync(gid, new() { ["split"] = "2", ["max-connection-per-server"] = "2" });
+        await mgr.Aria.ResumeAsync(gid);
         await Task.Delay(800);
-        await mgr.PauseAsync(gid);
+        await mgr.Aria.PauseAsync(gid);
         await Task.Delay(600);
-        var paused = await mgr.StatusAsync(gid);
+        var paused = await mgr.Aria.StatusAsync(gid);
         Check("http-pause", paused?.Status == "paused", paused?.Status ?? "null");
-        await mgr.ResumeAsync(gid);
-        bool done = await WaitComplete(mgr, gid, 60);
+        await mgr.Aria.ResumeAsync(gid);
+        bool done = await WaitComplete(mgr, key, 60);
         var dlA = Path.Combine(settings.SaveDir, "a.bin");
-        var stA = await mgr.StatusAsync(gid);
+        var stA = await mgr.Aria.StatusAsync(gid);
         Check("http-download-hash", done && File.Exists(dlA) && HashFile(dlA) == Hash(fileA),
             $"done={done} status={stA?.Status} total={stA?.Total} completed={stA?.Completed} path={stA?.Path} exists={File.Exists(dlA)}");
 
         // ---------- acceleration proof: per-connection throttle, 1 conn vs multi ----------
-        server.ThrottleBytesPerSec = 1024 * 1024; // 1 MB/s per connection
+        server.ThrottleBytesPerSec = 1024 * 1024;
         var dir1 = Path.Combine(work, "one"); Directory.CreateDirectory(dir1);
         var sw1 = Stopwatch.StartNew();
-        var g1 = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/big.bin", dir1, paused: true);
-        await mgr.ChangeOptionAsync(g1, new() { ["split"] = "1", ["max-connection-per-server"] = "1" });
-        await mgr.ResumeAsync(g1);
-        bool d1 = await WaitComplete(mgr, g1, 90);
+        var k1 = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/big.bin", dir1, paused: true);
+        await mgr.Aria.ChangeOptionAsync(SplitKey(k1).gid, new() { ["split"] = "1", ["max-connection-per-server"] = "1" });
+        await mgr.Aria.ResumeAsync(SplitKey(k1).gid);
+        bool d1 = await WaitComplete(mgr, k1, 90);
         sw1.Stop();
         var dirN = Path.Combine(work, "multi"); Directory.CreateDirectory(dirN);
         var swN = Stopwatch.StartNew();
-        var gN = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/big.bin", dirN);
-        bool dN = await WaitComplete(mgr, gN, 90);
+        var kN = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/big.bin", dirN);
+        bool dN = await WaitComplete(mgr, kN, 90);
         swN.Stop();
-        var st1 = await mgr.StatusAsync(g1); var stN = await mgr.StatusAsync(gN);
         Check("accel-files-ok", d1 && dN
             && File.Exists(Path.Combine(dir1, "big.bin")) && HashFile(Path.Combine(dir1, "big.bin")) == Hash(fileBig)
             && File.Exists(Path.Combine(dirN, "big.bin")) && HashFile(Path.Combine(dirN, "big.bin")) == Hash(fileBig),
-            $"d1={d1} st1={st1?.Status}/{st1?.Completed}/{st1?.Total} dN={dN} stN={stN?.Status}/{stN?.Completed}/{stN?.Total}");
+            $"d1={d1} dN={dN}");
         Check("accel-multi-faster", swN.Elapsed < sw1.Elapsed * 0.6,
             $"1conn={sw1.Elapsed.TotalSeconds:0.0}s multi16={swN.Elapsed.TotalSeconds:0.0}s (server throttles each connection to 1MB/s)");
-
-        // ---------- BT: local tracker + seeding aria2, magnet download ----------
         server.ThrottleBytesPerSec = 0;
+
+        // ---------- BT via rqbit: local tracker + seeding aria2 ----------
         var btRoot = "tyt-test-pack";
         var btA = RandomBytes(2 * 1024 * 1024, 3);
         var btB = RandomBytes(2 * 1024 * 1024, 4);
@@ -156,6 +185,7 @@ public static class SelfTest
             $"http://127.0.0.1:{tracker.Port}/announce", 64 * 1024, out var infoHashHex);
         var parsed = TorrentFile.Parse(torrent);
         Check("torrent-parse", parsed.name == btRoot && parsed.files.Count == 2);
+        Check("torrent-infohash", TorrentFile.InfoHashHex(torrent) == infoHashHex, infoHashHex);
 
         var seedDir = Path.Combine(work, "seed");
         Directory.CreateDirectory(Path.Combine(seedDir, btRoot));
@@ -169,7 +199,8 @@ public static class SelfTest
         {
             $"--dir={seedDir}", $"--listen-port={seedPort}", "--enable-dht=false",
             "--enable-peer-exchange=false", "--bt-enable-lpd=false", "--seed-ratio=100",
-            "--seed-time=600", "--check-integrity=true", "--quiet=true", torrentPath,
+            "--seed-time=900", "--check-integrity=true", "--quiet=true",
+            "--max-overall-upload-limit=1M", torrentPath,
         }) seedPsi.ArgumentList.Add(a);
         var seedProc = Process.Start(seedPsi)!; SeedProc = seedProc;
         await Task.Delay(3000);
@@ -178,62 +209,148 @@ public static class SelfTest
         var btDir = Path.Combine(work, "bt-dl"); Directory.CreateDirectory(btDir);
         var magnet = $"magnet:?xt=urn:btih:{infoHashHex}&dn={btRoot}&tr=" +
                      Uri.EscapeDataString($"http://127.0.0.1:{tracker.Port}/announce");
-        var gBt = await mgr.AddLinkAsync(magnet, btDir, trackers: new[] { $"http://127.0.0.1:{tracker.Port}/announce" });
-        bool btDone = await WaitComplete(mgr, gBt, 120);
+        var kBt = await mgr.AddLinkAsync(magnet, btDir, trackers: new[] { $"http://127.0.0.1:{tracker.Port}/announce" });
+        Check("bt-routed-rqbit", kBt.StartsWith("rqbit:"), kBt);
+        bool btDone = await WaitComplete(mgr, kBt, 120);
         var btOutA = Path.Combine(btDir, btRoot, "a.bin");
         var btOutB = Path.Combine(btDir, btRoot, "b.bin");
-        Check("bt-magnet-download-hash", btDone && File.Exists(btOutA) && File.Exists(btOutB)
+        var btTask = await mgr.StatusAsync("rqbit", SplitKey(kBt).gid);
+        Check("rqbit-magnet-download-hash", btDone && File.Exists(btOutA) && File.Exists(btOutB)
             && HashFile(btOutA) == Hash(btA) && HashFile(btOutB) == Hash(btB),
-            $"done={btDone}");
+            $"done={btDone} peers={btTask?.Connections} seeders={btTask?.Seeders} seen={btTask?.SeenPeers} progress={btTask?.Completed}/{btTask?.Total}");
 
-        // aria2 refuses the same infohash twice: drop the magnet task (keep files) before select test
-        var btTasks = await mgr.ListAsync();
-        foreach (var bt in btTasks.Where(t => t.IsBt))
-            await mgr.RemoveAsync(bt.Gid, deleteFiles: false);
+        // rqbit pause/resume
+        await mgr.PauseAsync(btTask!);
+        await Task.Delay(600);
+        var pausedBt = await mgr.StatusAsync("rqbit", SplitKey(kBt).gid);
+        Check("rqbit-pause", pausedBt?.Status == "paused", pausedBt?.Status ?? "null");
+        await mgr.ResumeAsync(pausedBt!);
+        await Task.Delay(600);
+        var resumedBt = await mgr.StatusAsync("rqbit", SplitKey(kBt).gid);
+        Check("rqbit-resume", resumedBt?.Status == "active", resumedBt?.Status ?? "null");
+        await mgr.RemoveAsync(resumedBt!, deleteFiles: false);
         await Task.Delay(500);
 
-        // file selection: only a.bin
+        // file selection via rqbit: only a.bin
         var selDir = Path.Combine(work, "bt-sel"); Directory.CreateDirectory(selDir);
-        var gSel = await mgr.AddTorrentAsync(torrent, selDir,
-            trackers: new[] { $"http://127.0.0.1:{tracker.Port}/announce" }, selectFile: "1");
-        bool selDone = await WaitComplete(mgr, gSel, 120);
+        var kSel = await mgr.AddTorrentAsync(torrent, selDir, selectOnly0: new[] { 0 });
+        bool selDone = await WaitComplete(mgr, kSel, 120);
+        var selTask = await mgr.StatusAsync("rqbit", SplitKey(kSel).gid);
         var selA = Path.Combine(selDir, btRoot, "a.bin");
-        var selB = Path.Combine(selDir, btRoot, "b.bin");
-        bool bAbsentOrIncomplete = !File.Exists(selB) || new FileInfo(selB).Length < btB.Length;
-        Check("bt-select-file", selDone && File.Exists(selA) && HashFile(selA) == Hash(btA) && bAbsentOrIncomplete,
-            $"done={selDone} bExists={File.Exists(selB)}");
-
-        // ---------- restart recovery ----------
-        server.ThrottleBytesPerSec = 512 * 1024;
-        var gRe = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/restart.bin", paused: true);
+        long bProgress = selTask?.Files.Count > 1 ? selTask.Files[1].completed : -1;
+        Check("rqbit-select-file", selDone && File.Exists(selA) && HashFile(selA) == Hash(btA) && bProgress == 0,
+            $"done={selDone} bProgress={bProgress} total={selTask?.Total}");
+        await mgr.RemoveAsync(selTask!, deleteFiles: false);
         await Task.Delay(500);
-        int ariaPid = mgr.ProcessId;
+
+        // ---------- legacy migration: aria2 BT partial -> rqbit ----------
+        var migDir = Path.Combine(work, "mig-dl"); Directory.CreateDirectory(migDir);
+        var legacyGid = await mgr.Aria.AddTorrentAsync(torrent, migDir,
+            trackers: new[] { $"http://127.0.0.1:{tracker.Port}/announce" });
+        long partial = 0;
+        for (int i = 0; i < 40 && partial == 0; i++)
+        {
+            await Task.Delay(500);
+            var lt = await mgr.Aria.StatusAsync(legacyGid);
+            if (lt != null) partial = lt.Completed;
+            if (lt != null && lt.Total > 0 && lt.Completed >= lt.Total) break;
+        }
+        Check("legacy-aria2-bt-partial", partial > 0, $"partial={partial}");
+        var (migrated, kept) = await mgr.MigrateLegacyBtAsync(timeoutSec: 60);
+        Check("legacy-migration", migrated >= 1, $"migrated={migrated} kept={kept}");
+        var afterMig = await mgr.ListAsync();
+        var migTask = afterMig.FirstOrDefault(t => t.Engine == "rqbit" && t.InfoHash == infoHashHex);
+        bool migDone = migTask != null && await WaitComplete(mgr, "rqbit:" + migTask.Gid, 120);
+        var migA = Path.Combine(migDir, btRoot, "a.bin");
+        var migB = Path.Combine(migDir, btRoot, "b.bin");
+        bool ariaBtGone = !afterMig.Any(t => t.Engine == "aria2" && t.IsBt);
+        Check("legacy-migration-hash", migDone && File.Exists(migA) && File.Exists(migB)
+            && HashFile(migA) == Hash(btA) && HashFile(migB) == Hash(btB) && ariaBtGone,
+            $"done={migDone} ariaBtGone={ariaBtGone} rqbitTask={migTask?.Gid}");
+
+        // ---------- restart recovery (both engines) ----------
+        server.ThrottleBytesPerSec = 512 * 1024;
+        var kRe = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/restart.bin", paused: true);
+        await Task.Delay(500);
+        int ariaPid = mgr.Aria.ProcessId, rqPid = mgr.Rq.ProcessId;
         await mgr.ShutdownAsync();
-        Check("shutdown-no-residual", !IsAlive(ariaPid), $"pid={ariaPid}");
+        Check("shutdown-no-residual", !IsAlive(ariaPid) && !IsAlive(rqPid),
+            $"aria2pid={ariaPid} rqbitpid={rqPid}");
         mgr.Dispose();
 
-        var mgr2 = new Aria2Manager(settings); CurrentMgr = mgr2;
+        var mgr2 = new DownloadManager(settings); CurrentMgr = mgr2;
         await mgr2.StartAsync();
-        await Task.Delay(1000);
+        await Task.Delay(1500);
         var restored = await mgr2.ListAsync();
         var reTask = restored.FirstOrDefault(t => t.Link.Contains("restart.bin") || t.Name == "restart.bin");
-        Check("restart-task-restored", reTask != null,
-            "tasks=" + string.Join(",", restored.Select(t => t.Name + ":" + t.Status)));
+        var rqRestored = restored.FirstOrDefault(t => t.Engine == "rqbit" && t.InfoHash == infoHashHex);
+        Check("restart-task-restored", reTask != null && rqRestored != null,
+            "tasks=" + string.Join(",", restored.Select(t => t.Engine + ":" + t.Name + ":" + t.Status)));
         if (reTask != null)
         {
             server.ThrottleBytesPerSec = 0;
-            try { await mgr2.ResumeAsync(reTask.Gid); } catch { }
-            bool reDone = await WaitComplete(mgr2, reTask.Gid, 60);
+            try { await mgr2.ResumeAsync(reTask); } catch { }
+            bool reDone = await WaitComplete(mgr2, reTask.Engine + ":" + reTask.Gid, 60);
             var reFile = Path.Combine(settings.SaveDir, "restart.bin");
             Check("restart-resume-hash", reDone && File.Exists(reFile) && HashFile(reFile) == Hash(fileA));
         }
-        int pid2 = mgr2.ProcessId;
+
+        // ---------- public torrent probe: real peers or evidence ----------
+        await PublicProbeAsync(mgr2, work);
+
+        int pidA2 = mgr2.Aria.ProcessId, pidR2 = mgr2.Rq.ProcessId;
         await mgr2.ShutdownAsync();
-        Check("shutdown2-no-residual", !IsAlive(pid2));
+        Check("shutdown2-no-residual", !IsAlive(pidA2) && !IsAlive(pidR2));
         mgr2.Dispose();
 
         try { seedProc.Kill(entireProcessTree: true); } catch { }
         server.Stop(); tracker.Stop();
+    }
+
+    private static async Task PublicProbeAsync(DownloadManager mgr, string work)
+    {
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var listing = await http.GetStringAsync(
+                "https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/");
+            var m = Regex.Match(listing, @"debian-[0-9.]+-amd64-netinst\.iso\.torrent");
+            if (!m.Success) { Check("public-probe-peers", false, "debian listing parse failed"); return; }
+            var torrentBytes = await http.GetByteArrayAsync(
+                "https://cdimage.debian.org/debian-cd/current/amd64/bt-cd/" + m.Value);
+            var hash = TorrentFile.InfoHashHex(torrentBytes);
+            var name = m.Value.Replace(".torrent", "");
+            var magnet = $"magnet:?xt=urn:btih:{hash}&dn={Uri.EscapeDataString(name)}" +
+                         "&tr=" + Uri.EscapeDataString("http://bttracker.debian.org:6969/announce");
+            var probeDir = Path.Combine(work, "probe"); Directory.CreateDirectory(probeDir);
+            Log.Write($"public-probe start {name} hash={hash}");
+            var key = await mgr.AddLinkAsync(magnet, probeDir);
+            var gid = SplitKey(key).gid;
+            int maxPeers = 0, maxSeeders = 0, maxSeen = 0;
+            long maxBytes = 0;
+            for (int i = 0; i < 15; i++)
+            {
+                await Task.Delay(5000);
+                var t = await mgr.StatusAsync("rqbit", gid);
+                if (t == null) break;
+                maxPeers = Math.Max(maxPeers, t.Connections);
+                maxSeeders = Math.Max(maxSeeders, t.Seeders);
+                maxSeen = Math.Max(maxSeen, t.SeenPeers);
+                maxBytes = Math.Max(maxBytes, t.Completed);
+                var (dht, dht6) = await mgr.Rq.DhtStatsAsync();
+                Log.Write($"public-probe t={(i + 1) * 5}s peers={t.Connections} seeders={t.Seeders} seen={t.SeenPeers} bytes={t.Completed} speed={t.Speed} dht={dht}/{dht6}");
+                if (t.Completed > 200L * 1024 * 1024) break;
+            }
+            var (dhtFinal, dht6Final) = await mgr.Rq.DhtStatsAsync();
+            Check("public-probe-peers", maxPeers > 0 || maxBytes > 0,
+                $"{name} maxPeers={maxPeers} maxSeeders={maxSeeders} maxSeen={maxSeen} bytes={maxBytes} dhtRouting={dhtFinal}/{dht6Final}");
+            var probeTask = await mgr.StatusAsync("rqbit", gid);
+            if (probeTask != null) await mgr.RemoveAsync(probeTask, deleteFiles: true);
+        }
+        catch (Exception ex)
+        {
+            Check("public-probe-peers", false, "probe exception: " + ex.Message);
+        }
     }
 
     private static bool IsAlive(int pid)

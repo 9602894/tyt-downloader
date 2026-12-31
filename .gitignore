@@ -2,3 +2,5 @@ publish/
 dist/
 selftest-out/
 *.user
+bin/
+obj/
