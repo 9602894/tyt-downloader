@@ -30,8 +30,8 @@ public static class SelfTest
         Directory.CreateDirectory(outDir);
         _outDir = outDir;
         try { RunAsync(outDir).GetAwaiter().GetResult(); }
-        finally { try { SeedProc?.Kill(entireProcessTree: true); } catch { } }
         catch (Exception ex) { Check("selftest-crash", false, ex.ToString()); }
+        finally { try { SeedProc?.Kill(entireProcessTree: true); } catch { } }
         Lines.Add(_fail == 0 ? "ALL PASS" : $"FAILURES={_fail}");
         File.WriteAllLines(Path.Combine(outDir, "selftest-result.txt"), Lines);
         return _fail == 0 ? 0 : 1;
