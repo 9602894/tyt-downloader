@@ -103,7 +103,13 @@ jobs:
           $sw.Stop()
           Write-Host "selftest wall time: $($sw.Elapsed.TotalSeconds)s exit=$($p.ExitCode)"
           Get-Content selftest-out/selftest-result.txt
-          if ($p.ExitCode -ne 0) { Write-Error "selftest failed"; exit 1 }
+          if ($p.ExitCode -ne 0) {
+            Write-Host "--- download.log ---"
+            Get-Content selftest-data/logs/download.log -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Write-Host "--- aria2.log ---"
+            Get-Content selftest-data/logs/aria2.log -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Write-Error "selftest failed"; exit 1
+          }
           if (-not (Select-String -Path selftest-out/selftest-result.txt -Pattern "ALL PASS" -Quiet)) {
             Write-Error "selftest did not report ALL PASS"; exit 1
           }

@@ -119,7 +119,9 @@ public static class SelfTest
         await mgr.ResumeAsync(gid);
         bool done = await WaitComplete(mgr, gid, 60);
         var dlA = Path.Combine(settings.SaveDir, "a.bin");
-        Check("http-download-hash", done && File.Exists(dlA) && HashFile(dlA) == Hash(fileA));
+        var stA = await mgr.StatusAsync(gid);
+        Check("http-download-hash", done && File.Exists(dlA) && HashFile(dlA) == Hash(fileA),
+            $"done={done} status={stA?.Status} total={stA?.Total} completed={stA?.Completed} path={stA?.Path} exists={File.Exists(dlA)}");
 
         // ---------- acceleration proof: per-connection throttle, 1 conn vs multi ----------
         server.ThrottleBytesPerSec = 1024 * 1024; // 1 MB/s per connection
@@ -135,9 +137,11 @@ public static class SelfTest
         var gN = await mgr.AddLinkAsync($"http://127.0.0.1:{server.Port}/big.bin", dirN);
         bool dN = await WaitComplete(mgr, gN, 90);
         swN.Stop();
+        var st1 = await mgr.StatusAsync(g1); var stN = await mgr.StatusAsync(gN);
         Check("accel-files-ok", d1 && dN
-            && HashFile(Path.Combine(dir1, "big.bin")) == Hash(fileBig)
-            && HashFile(Path.Combine(dirN, "big.bin")) == Hash(fileBig));
+            && File.Exists(Path.Combine(dir1, "big.bin")) && HashFile(Path.Combine(dir1, "big.bin")) == Hash(fileBig)
+            && File.Exists(Path.Combine(dirN, "big.bin")) && HashFile(Path.Combine(dirN, "big.bin")) == Hash(fileBig),
+            $"d1={d1} st1={st1?.Status}/{st1?.Completed}/{st1?.Total} dN={dN} stN={stN?.Status}/{stN?.Completed}/{stN?.Total}");
         Check("accel-multi-faster", swN.Elapsed < sw1.Elapsed * 0.6,
             $"1conn={sw1.Elapsed.TotalSeconds:0.0}s multi16={swN.Elapsed.TotalSeconds:0.0}s (server throttles each connection to 1MB/s)");
 
