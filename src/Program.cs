@@ -379,7 +379,7 @@ public sealed class MainForm : Form
         var rows = _tasks.Where(t => _filter switch
         {
             "active" => t.Status is "active" or "waiting" or "paused",
-            "done" => t.Status == "complete",
+            "done" => t.Status == "complete" || (t.IsBt && t.Total > 0 && t.Completed >= t.Total),
             _ => true,
         }).ToList();
         _grid.SuspendLayout();

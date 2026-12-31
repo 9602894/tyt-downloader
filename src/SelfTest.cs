@@ -14,18 +14,23 @@ public static class SelfTest
 {
     private static readonly List<string> Lines = new();
     private static int _fail;
+    private static string _outDir = "";
+    public static Process? SeedProc;
 
     private static void Check(string name, bool ok, string detail = "")
     {
         Lines.Add($"{(ok ? "PASS" : "FAIL")} {name} {detail}");
         Console.WriteLine(Lines[^1]);
+        try { File.WriteAllLines(Path.Combine(_outDir, "selftest-result.txt"), Lines); } catch { }
         if (!ok) _fail++;
     }
 
     public static int Run(string outDir)
     {
         Directory.CreateDirectory(outDir);
+        _outDir = outDir;
         try { RunAsync(outDir).GetAwaiter().GetResult(); }
+        finally { try { SeedProc?.Kill(entireProcessTree: true); } catch { } }
         catch (Exception ex) { Check("selftest-crash", false, ex.ToString()); }
         Lines.Add(_fail == 0 ? "ALL PASS" : $"FAILURES={_fail}");
         File.WriteAllLines(Path.Combine(outDir, "selftest-result.txt"), Lines);
@@ -50,8 +55,9 @@ public static class SelfTest
             if (t == null) return false;
             if (t.Status == "error") { Log.Write("task error gid=" + gid); return false; }
             if (t.FollowedBy.Count > 0) gid = t.FollowedBy[0]; // magnet metadata -> real task
-            else if (t.Status == "complete" && t.Total > 0) return true;
-            else if (t.Status == "complete" && !t.IsBt) return true;
+            else if (t.Status == "complete") return true;
+            // BT finished downloading but seeding: aria2 keeps status=active
+            else if (t.IsBt && t.Total > 0 && t.Completed >= t.Total) return true;
             await Task.Delay(400);
         }
         return false;
@@ -158,7 +164,7 @@ public static class SelfTest
             "--enable-peer-exchange=false", "--bt-enable-lpd=false", "--seed-ratio=100",
             "--seed-time=600", "--check-integrity=true", "--quiet=true", torrentPath,
         }) seedPsi.ArgumentList.Add(a);
-        var seedProc = Process.Start(seedPsi)!;
+        var seedProc = Process.Start(seedPsi)!; SeedProc = seedProc;
         await Task.Delay(3000);
         Check("seed-aria2-running", !seedProc.HasExited, $"pid={seedProc.Id}");
 

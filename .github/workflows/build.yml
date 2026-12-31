@@ -91,7 +91,15 @@ jobs:
         run: |
           $exe = "$PWD/installed/tyt-downloader.exe"
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "selftest-out" -Wait -PassThru
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "selftest-out" -PassThru
+          if (-not $p.WaitForExit(480000)) {
+            Write-Host "SELFTEST TIMEOUT after 480s, partial results:"
+            Get-Content selftest-out/selftest-result.txt -ErrorAction SilentlyContinue
+            Get-Content selftest-data/logs/download.log -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Get-Process aria2c -ErrorAction SilentlyContinue | Stop-Process -Force
+            exit 1
+          }
           $sw.Stop()
           Write-Host "selftest wall time: $($sw.Elapsed.TotalSeconds)s exit=$($p.ExitCode)"
           Get-Content selftest-out/selftest-result.txt
