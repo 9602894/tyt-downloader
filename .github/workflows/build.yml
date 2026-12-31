@@ -1,0 +1,185 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish self-contained exe
+        shell: pwsh
+        run: |
+          dotnet publish src/tyt-downloader.csproj -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:SatelliteResourceLanguages=en -p:DebugType=none -p:DebugSymbols=false `
+            -p:InformationalVersion="1.0.0+$env:GITHUB_SHA" -o publish
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item publish/tyt-downloader.exe | Select-Object Name, Length
+
+      - name: Bundle official aria2 1.37.0 (verify SHA-256)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip"
+          Invoke-WebRequest -Uri $url -OutFile aria2.zip
+          $hash = (Get-FileHash aria2.zip -Algorithm SHA256).Hash.ToLower()
+          Write-Host "aria2 zip sha256=$hash"
+          if ($hash -ne "67d015301eef0b612191212d564c5bb0a14b5b9c4796b76454276a4d28d9b288") {
+            Write-Error "aria2 checksum mismatch"; exit 1
+          }
+          Expand-Archive aria2.zip -DestinationPath aria2-extract -Force
+          New-Item -ItemType Directory -Force publish/aria2 | Out-Null
+          Copy-Item aria2-extract/aria2-1.37.0-win-64bit-build1/aria2c.exe publish/aria2/
+          Copy-Item aria2-extract/aria2-1.37.0-win-64bit-build1/COPYING publish/aria2/ -ErrorAction SilentlyContinue
+          Copy-Item aria2-extract/aria2-1.37.0-win-64bit-build1/README.html publish/aria2/ -ErrorAction SilentlyContinue
+          @"
+          aria2 1.37.0 official Windows binary, bundled unmodified.
+          License: GPL-2.0-or-later (see COPYING in this folder).
+          Source code: https://github.com/aria2/aria2
+          Release: https://github.com/aria2/aria2/releases/tag/release-1.37.0
+          "@ | Set-Content publish/aria2/SOURCE.txt -Encoding UTF8
+          & publish/aria2/aria2c.exe --version | Select-Object -First 1
+          Get-ChildItem publish -Recurse | Select-Object FullName, Length
+
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          $short = $env:GITHUB_SHA.Substring(0, 6)
+          & $iscc "/DCommitShort=$short" installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Install silently (real installed surface)
+        shell: pwsh
+        run: |
+          $short = $env:GITHUB_SHA.Substring(0, 6)
+          $setup = "dist/tyt-downloader-setup-$short.exe"
+          $installDir = "$PWD/installed"
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$installDir" -Wait -PassThru
+          Write-Host "installer exit=$($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { exit 1 }
+          if (-not (Test-Path "$installDir/tyt-downloader.exe")) { Write-Error "installed exe missing"; exit 1 }
+          if (-not (Test-Path "$installDir/aria2/aria2c.exe")) { Write-Error "bundled aria2 missing"; exit 1 }
+          if (-not (Test-Path "$installDir/aria2/COPYING")) { Write-Error "aria2 license missing"; exit 1 }
+          Get-ChildItem $installDir -Recurse | Select-Object FullName, Length
+
+      - name: Self-test installed app (http accel proof, BT magnet, select-file, restart, no residual)
+        shell: pwsh
+        env:
+          TYT_DOWNLOADER_DATA: ${{ github.workspace }}\selftest-data
+        run: |
+          $exe = "$PWD/installed/tyt-downloader.exe"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest", "selftest-out" -Wait -PassThru
+          $sw.Stop()
+          Write-Host "selftest wall time: $($sw.Elapsed.TotalSeconds)s exit=$($p.ExitCode)"
+          Get-Content selftest-out/selftest-result.txt
+          if ($p.ExitCode -ne 0) { Write-Error "selftest failed"; exit 1 }
+          if (-not (Select-String -Path selftest-out/selftest-result.txt -Pattern "ALL PASS" -Quiet)) {
+            Write-Error "selftest did not report ALL PASS"; exit 1
+          }
+          $left = Get-Process aria2c -ErrorAction SilentlyContinue
+          if ($left) { Write-Error "aria2c residual process after selftest"; $left | Format-Table; exit 1 }
+          Write-Host "no aria2c residual"
+
+      - name: GUI smoke test installed app (launch, screenshot, graceful close, no residual)
+        shell: pwsh
+        env:
+          TYT_DOWNLOADER_DATA: ${{ github.workspace }}\gui-data
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $exe = "$PWD/installed/tyt-downloader.exe"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $exe -PassThru
+          $windowMs = -1
+          for ($i = 0; $i -lt 100; $i++) {
+            Start-Sleep -Milliseconds 200
+            $p.Refresh()
+            if ($p.HasExited) { Write-Error "app exited early code=$($p.ExitCode)"; exit 1 }
+            if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -ne "") { $windowMs = $sw.ElapsedMilliseconds; break }
+          }
+          Write-Host "cold first window: ${windowMs}ms title=$($p.MainWindowTitle)"
+          if ($windowMs -lt 0) { Write-Error "main window never appeared"; exit 1 }
+          Start-Sleep -Seconds 4
+          $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+          $bmp.Save("$PWD/smoke.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $colors = @{}
+          for ($x = 0; $x -lt $bounds.Width; $x += 12) {
+            for ($y = 0; $y -lt $bounds.Height; $y += 12) {
+              $colors[$bmp.GetPixel($x, $y).ToArgb()] = $true
+            }
+          }
+          Write-Host "distinct sampled colors: $($colors.Count)"
+          $g.Dispose(); $bmp.Dispose()
+          if ($colors.Count -lt 12) { Write-Error "screenshot looks blank"; exit 1 }
+          # graceful close must take aria2 down with it
+          $closed = $p.CloseMainWindow()
+          Write-Host "CloseMainWindow sent: $closed"
+          if (-not $p.WaitForExit(20000)) { Write-Error "app did not exit on close (hang)"; Stop-Process -Id $p.Id -Force; exit 1 }
+          Write-Host "app exit code=$($p.ExitCode)"
+          Start-Sleep -Seconds 2
+          $left = Get-Process aria2c -ErrorAction SilentlyContinue
+          if ($left) { Write-Error "aria2c residual after GUI close"; $left | Format-Table; exit 1 }
+          Write-Host "no aria2c residual after GUI close"
+          Get-Content gui-data/logs/download.log -ErrorAction SilentlyContinue
+
+      - name: Upload test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: |
+            smoke.png
+            selftest-out/selftest-result.txt
+          if-no-files-found: ignore
+
+      - name: Release (Beijing time, commit id)
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $beijing = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
+            [DateTime]::UtcNow, 'China Standard Time')
+          $short = $env:GITHUB_SHA.Substring(0, 6)
+          $tag = "v1.0.0-" + $beijing.ToString("yyyy-MM-dd-HHmmss") + "-" + $short
+          $title = "tyt下载 " + $beijing.ToString("yyyy-MM-dd HH:mm") + " ($short)"
+          $accel = (Select-String -Path selftest-out/selftest-result.txt -Pattern "accel-multi-faster").Line
+          $notes = @"
+          类似迅雷的本地下载工具：磁力、.torrent、http/https/ftp、metalink、thunder/qqdl/flashget 解码。
+          无账号、无云端哈希审查。没有迅雷的服务器加速/离线下载，速度取决于源和做种者。
+          极速模式默认开：16 连接分段、多源并行、GitHub 镜像并行、大批公共 tracker、DHT/PEX/本地发现、端口映射。
+          ed2k 与 m3u8 分片合并暂不支持，界面会明确提示。
+
+          引擎：官方 aria2 1.37.0 随包内置（GPL-2.0-or-later，许可证在安装目录 aria2 文件夹）。
+          提交：$env:GITHUB_SHA
+          CI 自测（安装后真启动）：HTTP 下载/暂停继续/哈希、加速对比（$accel）、本地做种磁力下载、文件选择、重启恢复、关闭无残留、界面截图，全部通过才发版。
+          "@
+          gh release create $tag "dist/tyt-downloader-setup-$short.exe" --title $title --notes $notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release view $tag --json assets --jq '.assets[].url'
