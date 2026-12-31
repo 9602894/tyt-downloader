@@ -215,8 +215,22 @@ public sealed class RqbitManager : IDisposable
     public async Task SelectFilesAsync(int id, IEnumerable<int> only0)
     {
         var body = JsonSerializer.Serialize(new { only_files = only0.ToArray() });
-        await PostJsonAsync($"/torrents/{id}/update_only_files",
-            new StringContent(body, Encoding.UTF8, "application/json"));
+        // rqbit rejects file selection while the torrent is still
+        // initializing; retry until it is ready (real users hit this too
+        // when selecting files right after adding)
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await PostJsonAsync($"/torrents/{id}/update_only_files",
+                    new StringContent(body, Encoding.UTF8, "application/json"));
+                break;
+            }
+            catch (InvalidOperationException ex) when (attempt < 60 && ex.Message.Contains("initializing"))
+            {
+                await Task.Delay(500);
+            }
+        }
         Log.Write($"rqbit select files id={id} only=[{string.Join(",", only0)}]");
     }
 
