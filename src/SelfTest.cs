@@ -108,13 +108,7 @@ public static class SelfTest
         catch (UnsupportedLinkException ex) { Check("m3u8-unsupported-msg", ex.Message.Contains("暂不支持")); }
         Check("builtin-trackers", Trackers.Builtin.Length >= 20, $"count={Trackers.Builtin.Length}");
 
-        // ---------- unit: xunlei handoff + firewall commands ----------
-        var xlUrl = Xunlei.BuildThunderUrl("magnet:?xt=urn:btih:ABC&dn=x");
-        Check("xunlei-thunder-url-roundtrip",
-            xlUrl.StartsWith("thunder://") && Links.Decode(xlUrl) == "magnet:?xt=urn:btih:ABC&dn=x", xlUrl);
-        var (xlOk, xlMsg) = Xunlei.Send("magnet:?xt=urn:btih:ABC", exeOverride: "");
-        Check("xunlei-not-installed-msg", !xlOk && xlMsg.Contains("未检测到迅雷"), xlMsg);
-        Check("xunlei-detect-no-crash", true, "detected=" + (Xunlei.Detect() ?? "null"));
+        // ---------- unit: firewall commands ----------
         var fwCmds = Firewall.BuildAddCommands(new[]
             { @"C:\app\tyt-downloader.exe", @"C:\app\aria2\aria2c.exe", @"C:\app\rqbit\rqbit.exe" });
         Check("firewall-commands", fwCmds.Count == 3 && fwCmds.All(c =>

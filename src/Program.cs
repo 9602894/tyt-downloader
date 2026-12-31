@@ -433,8 +433,6 @@ public sealed class MainForm : Form
         });
         if (t.Status == "paused") Item("继续", () => _mgr!.ResumeAsync(t));
         else Item("暂停", () => _mgr!.PauseAsync(t), t.Status is "active" or "waiting");
-        Item("发送到迅雷（外置，受迅雷审查）…", () => { SendTaskToXunlei(t); return Task.CompletedTask; },
-            t.Link != "");
         menu.Items.Add(new ToolStripSeparator());
         Item("打开文件", () => { OpenFile(t); return Task.CompletedTask; });
         Item("打开所在目录", () => { OpenDir(t); return Task.CompletedTask; });
@@ -583,17 +581,8 @@ public sealed class MainForm : Form
         var backupLbl = Theme.Lbl("备用链接 / Web Seed（可选，同一文件的 http 地址，多源并行加速）：", muted: true);
         backupLbl.Location = new Point(16, 436);
         var backupTxt = Theme.Txt(); backupTxt.Location = new Point(16, 462); backupTxt.Width = 630;
-        var ok = Theme.Btn("开始下载", primary: true); ok.Location = new Point(360, 500);
-        var btnXunlei = Theme.Btn("发送到迅雷…"); btnXunlei.Location = new Point(458, 500);
+        var ok = Theme.Btn("开始下载", primary: true); ok.Location = new Point(470, 500);
         var cancel = Theme.Btn("取消"); cancel.Location = new Point(568, 500);
-        btnXunlei.Click += (_, _) =>
-        {
-            var links = txt.Text.Split('\n').Select(x => x.Trim()).Where(x => x != "").ToList();
-            if (chosenFile != null && chosenFile.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase))
-                SendToXunleiWithWarning(null, chosenFile);
-            else if (links.Count > 0) SendToXunleiWithWarning(links[0], null);
-            else MessageBox.Show(f, "先粘贴链接或选择种子文件，再发送到迅雷。", "tyt下载");
-        };
         ok.Click += async (_, _) =>
         {
             var backups = backupTxt.Text.Trim() == "" ? null : new[] { backupTxt.Text.Trim() };
@@ -659,7 +648,7 @@ public sealed class MainForm : Form
             await RefreshTasksAsync();
         };
         cancel.Click += (_, _) => f.Close();
-        f.Controls.AddRange(new Control[] { lbl, txt, btnFile, fileLbl, fileList, dirLbl, dirTxt, btnDir, chkSeq, chkFirstLast, backupLbl, backupTxt, ok, btnXunlei, cancel });
+        f.Controls.AddRange(new Control[] { lbl, txt, btnFile, fileLbl, fileList, dirLbl, dirTxt, btnDir, chkSeq, chkFirstLast, backupLbl, backupTxt, ok, cancel });
         f.ShowDialog(this);
     }
 
@@ -696,26 +685,6 @@ public sealed class MainForm : Form
             await RefreshTasksAsync();
         }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "tyt下载"); }
-    }
-
-    private void SendTaskToXunlei(TaskInfo t) => SendToXunleiWithWarning(t.Link, null);
-
-    private void SendToXunleiWithWarning(string? link, string? torrentPath)
-    {
-        var exe = Xunlei.Detect();
-        if (exe == null)
-        {
-            MessageBox.Show(this, "未检测到迅雷。请先安装迅雷，或继续用本程序下载（不受审查）。",
-                "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-        var r = MessageBox.Show(this,
-            "把这个任务发送到迅雷下载？\n\n该任务将走迅雷，受其审查与账号规则（本程序自己的下载不受审查）。",
-            "tyt下载", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-        if (r != DialogResult.Yes) return;
-        var (ok, msg) = Xunlei.Send(link, torrentPath, exe);
-        _status.Text = msg;
-        if (!ok) MessageBox.Show(this, msg, "tyt下载", MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     /// <summary>First BT task: offer one-time firewall elevation. Refusal is explicit.</summary>
@@ -851,12 +820,7 @@ public sealed class MainForm : Form
         };
         f.Controls.AddRange(new Control[] { fwLbl, btnFw });
         y += 44;
-        var xlExe = Xunlei.Detect();
-        var xlLbl = Theme.Lbl("迅雷（外置发送）：" + (xlExe ?? "未检测到迅雷"), muted: true);
-        xlLbl.Location = new Point(16, y); xlLbl.MaximumSize = new Size(590, 0); xlLbl.AutoSize = true;
-        f.Controls.Add(xlLbl);
-        y += 36;
-        var note = Theme.Lbl("说明：磁力/种子走 rqbit 内核（uTP/DHT/IPv6），直链走 aria2。纯本地下载，没有账号、没有云端审查，\n也没有迅雷那种服务器加速/离线下载。速度取决于源站和做种者，没人做种的磁力依然没速度。\n「发送到迅雷」是把任务交给本机已装的迅雷，那个任务受迅雷审查。", muted: true);
+        var note = Theme.Lbl("说明：磁力/种子走 rqbit 内核（uTP/DHT/IPv6），直链走 aria2。纯本地下载，没有账号、没有云端审查，\n也没有迅雷那种服务器加速/离线下载。速度取决于源站和做种者，没人做种的磁力依然没速度。", muted: true);
         note.Location = new Point(16, y); note.Font = Theme.FontSmall;
         f.Controls.Add(note);
         y += 68;
@@ -945,8 +909,7 @@ public sealed class MainForm : Form
             "许可证与源码链接在安装目录 rqbit 文件夹。\n" +
             "直链引擎：官方 aria2 1.37.0（GPL-2.0-or-later）随包内置，\n" +
             "许可证与源码链接在安装目录 aria2 文件夹。\n" +
-            "「发送到迅雷」只拉起本机已装的迅雷，不打包迅雷任何组件；\n" +
-            "发送过去的任务受迅雷审查。界面架构参考 Motrix（MIT）。\n\n" +
+            "界面架构参考 Motrix（MIT）。\n\n" +
             $"日志：{AppPaths.LogFile}\n" +
             $"数据：{AppPaths.DataDir}（卸载不删下载文件和任务数据）");
         body.Location = new Point(20, 56);
