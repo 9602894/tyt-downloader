@@ -48,7 +48,22 @@ public static class SelfTest
         return b;
     }
     private static string Hash(byte[] b) => Convert.ToHexString(SHA256.HashData(b));
-    private static string HashFile(string p) => Hash(File.ReadAllBytes(p));
+    private static string HashFile(string p)
+    {
+        // engines keep seeding files open; read with sharing + retry
+        for (int i = 0; ; i++)
+        {
+            try
+            {
+                using var fs = new FileStream(p, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var ms = new MemoryStream();
+                fs.CopyTo(ms);
+                return Hash(ms.ToArray());
+            }
+            catch (IOException) when (i < 10) { Thread.Sleep(500); }
+        }
+    }
 
     private static (string engine, string gid) SplitKey(string key)
     {
