@@ -85,7 +85,7 @@ public static class SelfTest
         Check("builtin-trackers", Trackers.Builtin.Length >= 20, $"count={Trackers.Builtin.Length}");
 
         // ---------- local HTTP server (range + per-connection throttle) ----------
-        var work = Path.Combine(outDir, "work");
+        var work = Path.Combine(Path.GetFullPath(outDir), "work");
         Directory.CreateDirectory(work);
         var fileA = RandomBytes(4 * 1024 * 1024, 1);
         var fileBig = RandomBytes(12 * 1024 * 1024, 2);
@@ -185,6 +185,12 @@ public static class SelfTest
         Check("bt-magnet-download-hash", btDone && File.Exists(btOutA) && File.Exists(btOutB)
             && HashFile(btOutA) == Hash(btA) && HashFile(btOutB) == Hash(btB),
             $"done={btDone}");
+
+        // aria2 refuses the same infohash twice: drop the magnet task (keep files) before select test
+        var btTasks = await mgr.ListAsync();
+        foreach (var bt in btTasks.Where(t => t.IsBt))
+            await mgr.RemoveAsync(bt.Gid, deleteFiles: false);
+        await Task.Delay(500);
 
         // file selection: only a.bin
         var selDir = Path.Combine(work, "bt-sel"); Directory.CreateDirectory(selDir);
